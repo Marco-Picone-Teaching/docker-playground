@@ -1,4 +1,4 @@
-FROM python:3.9-slim-buster
+FROM python:3.12-slim
 
 # Copy Application Files & Requirements to /app
 COPY ./app /app
@@ -14,8 +14,8 @@ RUN pip3 install -r requirements.txt
 EXPOSE 7070
 
 # Python Container Application Configurations
-ENV PYTHONPATH "/app/"
-ENV PYTHONUNBUFFERED 1
+ENV PYTHONPATH="/app/"
+ENV PYTHONUNBUFFERED=1
 
 # Run the target application
 CMD [ "python3", "api_server.py" ]

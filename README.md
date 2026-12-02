@@ -41,11 +41,22 @@ The outline of the playground is as follows:
     - [Docker Compose](#docker-compose)
       - [Docker Compose Usage](#docker-compose-usage)
   - [Build Our First Docker Application](#build-our-first-docker-application)
+    - [Application Code](#application-code)
     - [Dockerfile](#dockerfile)
     - [Build the Container](#build-the-container)
     - [Run the Container](#run-the-container)
     - [Run the Container with Configuration File](#run-the-container-with-configuration-file)
     - [Stop \& Remove the Container](#stop--remove-the-container)
+    - [Choosing the Base Image Version](#choosing-the-base-image-version)
+  - [Build Our First Docker Application with uv](#build-our-first-docker-application-with-uv)
+    - [Project Structure](#project-structure)
+    - [Run the Application Locally](#run-the-application-locally)
+    - [Dockerfile with uv](#dockerfile-with-uv)
+    - [Running the Application in the Container: `myapp-server` vs `uv run`](#running-the-application-in-the-container-myapp-server-vs-uv-run)
+    - [Build the uv Container](#build-the-uv-container)
+    - [Run the uv Container](#run-the-uv-container)
+    - [Run the uv Container with Configuration File](#run-the-uv-container-with-configuration-file)
+    - [Stop \& Remove the uv Container](#stop--remove-the-uv-container)
 
 ## Virtual Machines & Containers
 
@@ -1215,6 +1226,8 @@ docker-compose rm -fsv
 
 In the myapp folder there is a simple Python application that we are going to containerize using Docker.
 This project shows a demo implementation of a simple HTTP RESTful API with a single endpoint that returns a JSON response.
+The same application managed with uv is available in the `myapp-uv` folder and is presented in
+[Build Our First Docker Application with uv](#build-our-first-docker-application-with-uv).
 
 The implementation is based on the following Python Frameworks 
 
@@ -1235,14 +1248,80 @@ To simplify the building and the structure of the container the application has 
 - **app**: Contains the Python application files allowing to easily copy them to the container and have a clear separation between the application and the Docker configuration.
 - **requirements.txt**: Contains the Python dependencies required by the application.
 - **Dockerfile**: Contains the instructions to build the Docker image for the application.
-- **conf.yaml**: Contains the configuration of the API server with the binding host and port, and the API base path. 
+- **app/conf.yaml**: Contains the configuration of the API server with the binding host and port, and the API base path. 
 This file is copied to the container and used by the application to read the default configuration. 
 A new configuration can be passed to the container using a volume at runtime (as we will see later).
+
+### Application Code
+
+The `app` folder contains the following files:
+
+```
+app/
+├── api_server.py           # Entry point: main() reads the configuration and starts the server
+├── conf.yaml               # Default configuration of the API server
+├── config/
+│   └── config_loader.py    # ConfigLoader: reads conf.yaml and merges it over the default values
+└── resources/
+    └── test_resource.py    # Flask-RESTful resource of the /test endpoint
+```
+
+The entry point of the application is the `main()` function of `api_server.py`:
+
+```python
+def main() -> None:
+    """ Read the configuration, create the application and run the HTTP server until it is stopped """
+
+    # Read the configuration file
+    configuration = ConfigLoader.load(CONF_FILE_PATH, DEFAULT_CONFIGURATION)
+    rest_configuration: dict[str, Any] = configuration["rest"]
+    host: str = rest_configuration["host"]
+    port: int = rest_configuration["port"]
+    api_prefix: str = rest_configuration["api_prefix"]
+
+    app = create_app(api_prefix)
+
+    # In a container the process has PID 1 and ignores SIGTERM unless a handler is installed
+    signal.signal(signal.SIGTERM, handle_sigterm)
+
+    print("Starting HTTP RESTful API Server ...")
+    http_server = make_server(host, port, app, threaded=True)
+    print(f"HTTP RESTful API Server running on http://{host}:{port}{api_prefix}/test")
+
+    try:
+        http_server.serve_forever()
+    except (KeyboardInterrupt, SystemExit):
+        print("HTTP RESTful API Server stopped")
+    finally:
+        http_server.server_close()
+```
+
+The main characteristics of the code are:
+
+- The configuration is read by the `ConfigLoader` class: `conf.yaml` is searched in the working directory and then in
+  the `app` folder, and its values are merged over the `DEFAULT_CONFIGURATION` of `api_server.py`, so a parameter
+  missing from the file keeps its default value.
+- The Flask application and the RESTful API are created by the `create_app()` function, that registers the
+  `TestResource` on the `<api_prefix>/test` endpoint.
+- The HTTP server is created with `make_server()` of Werkzeug (the library on which Flask is built) and runs until it
+  is stopped with `CTRL+C` or with the `SIGTERM` signal sent by `docker stop`
+  (see [Stop & Remove the Container](#stop--remove-the-container)).
+- The code uses Python **type hints** (e.g., `def main() -> None`, `dict[str, Any]`, `FrameType | None`), that can be
+  checked with a static type checker such as [mypy](https://mypy.readthedocs.io/). The `X | None` syntax requires
+  Python >= 3.10 (see [Choosing the Base Image Version](#choosing-the-base-image-version)).
+
+To run the application locally (outside Docker), install the dependencies of `requirements.txt` (e.g., in a virtual
+environment) and start the server from the `app` folder:
+
+```bash
+cd app
+python3 api_server.py
+```
 
 ### Dockerfile
 
 ```dockerfile
-FROM python:3.9-slim-buster
+FROM python:3.12-slim
 
 # Copy Application Files & Requirements to /app
 COPY ./app /app
@@ -1258,8 +1337,8 @@ RUN pip3 install -r requirements.txt
 EXPOSE 7070
 
 # Python Container Application Configurations
-ENV PYTHONPATH "/app/"
-ENV PYTHONUNBUFFERED 1
+ENV PYTHONPATH="/app/"
+ENV PYTHONUNBUFFERED=1
 
 # Run the target application
 CMD [ "python3", "api_server.py" ]
@@ -1267,11 +1346,15 @@ CMD [ "python3", "api_server.py" ]
 
 In this example with respect to the previously presented Dockerfile we used:
 
-- The `python:3.9-slim-buster` image as the base image instead of the `ubuntu` image and we do not need to install Python 3.
+- The `python:3.12-slim` image as the base image instead of the `ubuntu` image and we do not need to install Python 3
+  (the choice of the version is discussed in [Choosing the Base Image Version](#choosing-the-base-image-version)).
 - The `EXPOSE` instruction exposes port 7070, which is the port on which the API server will run. This is just a declaration and does not actually publish the port that is done when running the container.
 - The `PYTHONPATH` variable ensures that Python can find and import modules from the /app directory. 
 - The `PYTHONUNBUFFERED` variable ensures that all output from the application is immediately flushed to 
 the logs (**without this variable we are not able to read the logs of the Python application**), which is useful for real-time monitoring and debugging.
+- The `ENV` instruction uses the `KEY=value` syntax. The older `ENV KEY value` syntax (without `=`) still works but
+  is deprecated: recent Docker versions report it during the build with a `LegacyKeyValueFormat` warning. The
+  `KEY=value` syntax also allows to set more variables in a single instruction (e.g., `ENV A=1 B=2`).
 
 ### Build the Container
 
@@ -1281,26 +1364,20 @@ In order to build the container, we need to run the following command **in the s
 docker build -t myapp:0.1 .
 ```
 
-The output will be something like:
+The output reports the execution of each instruction of the Dockerfile (the details depend on the Docker version):
 
 ```bash
-[+] Building 8.6s (10/10) FINISHED                                                                                                                                                                   
- => [internal] load build definition from Dockerfile                                                                                                                                            0.0s
- => => transferring dockerfile: 532B                                                                                                                                                            0.0s
- => [internal] load .dockerignore                                                                                                                                                               0.0s
- => => transferring context: 2B                                                                                                                                                                 0.0s
- => [internal] load metadata for docker.io/library/python:3.9-slim-buster                                                                                                                       1.7s
- => CACHED [1/5] FROM docker.io/library/python:3.9-slim-buster@sha256:320a7a4250aba4249f458872adecf92eea88dc6abd2d76dc5c0f01cac9b53990                                                          0.0s
- => [internal] load build context                                                                                                                                                               0.0s
- => => transferring context: 2.64kB                                                                                                                                                             0.0s
- => [2/5] COPY ./app /app                                                                                                                                                                       0.0s
- => [3/5] COPY requirements.txt /app/requirements.txt                                                                                                                                           0.0s
- => [4/5] WORKDIR /app                                                                                                                                                                          0.0s
- => [5/5] RUN pip3 install -r requirements.txt                                                                                                                                                  6.3s
- => exporting to image                                                                                                                                                                          0.3s
- => => exporting layers                                                                                                                                                                         0.3s
- => => writing image sha256:191b6fa4328237bdf1eabbacc89440a558ca9aaf2f64cc6bd1269426bd867c06                                                                                                    0.0s 
- => => naming to docker.io/library/myapp:0.1                                                                                                                                                    0.0s
+ => [internal] load build definition from Dockerfile
+ => [internal] load metadata for docker.io/library/python:3.12-slim
+ => [internal] load .dockerignore
+ => [internal] load build context
+ => [1/5] FROM docker.io/library/python:3.12-slim
+ => [2/5] COPY ./app /app
+ => [3/5] COPY requirements.txt /app/requirements.txt
+ => [4/5] WORKDIR /app
+ => [5/5] RUN pip3 install -r requirements.txt
+ => exporting to image
+ => => naming to docker.io/library/myapp:0.1
 ```
 
 At the end of the process, the image `myapp:0.1` is created and available on the Docker host.
@@ -1358,21 +1435,15 @@ docker logs --tail 100 -f 7df2a5714aff
 The output will be something like:
 
 ```bash
-Read Configuration from file (conf.yaml): {'rest': {'api_prefix': '/api/iot', 'host': '0.0.0.0', 'port': 7070}}
+Read Configuration from file (/app/conf.yaml): {'rest': {'api_prefix': '/api/iot', 'host': '0.0.0.0', 'port': 7070}}
 Starting HTTP RESTful API Server ...
- * Serving Flask app 'api_server'
- * Debug mode: off
-WARNING: This is a development server. Do not use it in a production deployment. Use a production WSGI server instead.
- * Running on all addresses (0.0.0.0)
- * Running on http://127.0.0.1:7070
- * Running on http://172.17.0.3:7070
-Press CTRL+C to quit
+HTTP RESTful API Server running on http://0.0.0.0:7070/api/iot/test
 ```
 
-As you can see the application is running and the API server is listening on the port 7070.
-The reported IP addresses are the localhost and the container IP address but the API server is accessible from host machine using the host IP address and the port 7070.
-This is due to the fact that the container is running in a bridge network and the port is exposed to the host machine
-with the `-p 7070:7070` parameter.
+As you can see the application is running and the API server is listening on the port 7070 of all the network
+interfaces of the container (`0.0.0.0`). The API server is accessible from the host machine using the host IP address
+(or `localhost`) and the port 7070. This is due to the fact that the container is running in a bridge network and the
+port is exposed to the host machine with the `-p 7070:7070` parameter.
 
 Now you can access the API using the following URL: [http://localhost:7070/api/iot/test](http://localhost:7070/api/iot/test)
 and you should receive the following response:
@@ -1381,10 +1452,11 @@ and you should receive the following response:
 {
   "location_id": "test",
   "location_name": "test",
-  "latitude": 0,
-  "longitude": 0
+  "latitude": 0.0,
+  "longitude": 0.0
 }
 ```
+
 ### Run the Container with Configuration File
 
 Create a new file `test_conf.yaml` (there is one in the main folder) 
@@ -1429,3 +1501,438 @@ The first command stops the container and the second command removes the contain
 The remove will also remove the container logs and the container configuration.
 If a container is stopped and not removed it can be restarted using the `docker start` command passing the container ID or the container name.
 Restarting a container will not remove the logs and the configuration and the container will start from the last state.
+
+`docker stop` sends the `SIGTERM` signal to the main process of the container (the process with PID 1, in our case
+`python3 api_server.py`). A process with PID 1 **ignores** `SIGTERM` unless it installs a handler for it: in that case
+Docker waits for a timeout (configurable with `docker stop -t <seconds>`) and then kills the process with `SIGKILL`,
+and the container exits with code `137`. For this reason the API server installs a handler that terminates the
+application:
+
+```python
+def handle_sigterm(signum: int, frame: FrameType | None) -> None:
+    """ Stop the server when the container is stopped (docker stop sends SIGTERM to the main process) """
+    sys.exit(0)
+
+# In main()
+signal.signal(signal.SIGTERM, handle_sigterm)
+```
+
+`sys.exit(0)` raises a `SystemExit` exception that interrupts `serve_forever()`, so the server is closed and the
+container stops immediately with exit code `0`, as reported by `docker ps -a` (`Exited (0)`).
+
+### Choosing the Base Image Version
+
+The first line of the Dockerfile (`FROM python:3.12-slim`) selects the **base image**, and the same image is
+published by its maintainers in many versions and variants. The tag of the official
+[Python images](https://hub.docker.com/_/python) follows the structure `python:<python_version>-<variant>`:
+
+- **Python version**: e.g., `3.9`, `3.12`, `3.13` (or a specific patch release such as `3.12.16`). The application
+  and its dependencies must support the selected version.
+- **Variant**: the operating system on which Python is installed:
+  - no variant (e.g., `python:3.12`): a complete Debian image with compilers and many system libraries (the largest one);
+  - `-slim` (e.g., `python:3.12-slim`): a minimal Debian image with only the packages needed to run Python. It is the
+    usual choice for applications that do not need to compile native libraries;
+  - `-alpine` (e.g., `python:3.12-alpine`): based on Alpine Linux, even smaller, but some Python packages with native
+    code may require additional build steps;
+  - a Debian release name (e.g., `-buster`, `-bookworm`, `-trixie`), optionally combined with `slim`
+    (e.g., `python:3.12-slim-trixie`) to fix the version of the operating system.
+
+The previous versions of this example used `FROM python:3.9-slim-buster`, a good example of why the version matters:
+the image contains Python 3.9 and Debian 10 (buster), and both of them have reached their **end of life**, so they do
+not receive security updates anymore. The image can still be downloaded and used (old images are not removed), but
+for a new project we should start from a supported version, as `python:3.12-slim`, the same Python version (3.12)
+used by the other projects of the course.
+
+Changing the version only requires changing the `FROM` instruction, while the rest of the Dockerfile stays the same:
+
+```dockerfile
+FROM python:3.9-slim-buster
+
+# ... same instructions of the myapp Dockerfile ...
+```
+
+Building this variant with a different tag (e.g., `myapp:py39`) we can compare the two images and check the Python
+and Debian versions inside each container (`--entrypoint sh` replaces the command of the image with a shell command
+and `--rm` removes the container when it terminates):
+
+```bash
+docker run --rm --entrypoint sh myapp:0.1 -c 'python3 --version; cat /etc/debian_version'
+docker run --rm --entrypoint sh myapp:py39 -c 'python3 --version; cat /etc/debian_version'
+```
+
+The following table shows an example of comparison between the two versions (the exact patch release of Python and
+the Debian version depend on when the base image is downloaded, as explained below):
+
+| Image        | Base Image                | Python  | Operating System      |
+|--------------|---------------------------|---------|-----------------------|
+| `myapp:0.1`  | `python:3.12-slim`        | 3.12.x  | Debian 13 (trixie)    |
+| `myapp:py39` | `python:3.9-slim-buster`  | 3.9.x   | Debian 10 (buster)    |
+
+The Python version also affects the code that we can write. Running the `myapp:py39` image, the container fails at
+startup with:
+
+```bash
+TypeError: unsupported operand type(s) for |: 'type' and 'type'
+```
+
+The reason is the `X | None` syntax used in the type hints of the application (e.g., `FrameType | None`), that is
+supported at runtime only from Python 3.10. Changing the base image can therefore require changes to the code (in
+this case adding `from __future__ import annotations` at the beginning of the files), and the Python version of the
+image must match the one required by the application.
+
+Some general remarks:
+
+- A tag such as `python:3.12-slim` is **moving**: it always points to the latest `3.12.x` patch release and to the
+  current Debian release, so the same Dockerfile built at different times can produce different images.
+  A more specific tag (e.g., `python:3.12.16-slim-trixie`) makes the build more reproducible.
+- Avoid the `latest` tag (or no tag at all) for the base image: the Python version could change with a major update
+  and break the application.
+- Smaller images (`slim`, `alpine`) are faster to download and contain fewer packages, and therefore fewer potential
+  vulnerabilities.
+
+## Build Our First Docker Application with uv
+
+The `myapp-uv` folder contains **the same application** of `myapp` (the same endpoint, response and configuration
+files) but the Python project is managed with [uv](https://docs.astral.sh/uv/), as in the other projects of the course.
+
+The application does not change, but the way it is packaged does: the dependencies are declared in `pyproject.toml`
+and locked in `uv.lock`, the code is an installable package, and the application is started through a command
+declared in the project. This section shows what changes as a consequence in the **Dockerfile** and in the
+**commands** used to build and run the application, both locally and in the container.
+
+The main differences with respect to `myapp` are:
+
+| Aspect                  | `myapp` (pip)                                  | `myapp-uv` (uv)                                                       |
+|-------------------------|------------------------------------------------|-----------------------------------------------------------------------|
+| Dependencies            | `requirements.txt` with version ranges         | `pyproject.toml` + `uv.lock` with the exact locked versions           |
+| Code structure          | Python files in `app/`                         | `myapp` package in `src/myapp/`                                       |
+| Imports                 | `from resources.test_resource import ...`      | `from myapp.resources.test_resource import ...`                       |
+| Local run               | `python3 api_server.py` (from `app/`)          | `uv run myapp-server` (from any folder of the project)                |
+| Base image              | `python:3.12-slim`                             | `python:3.12-slim` + uv binary copied from its official image         |
+| Dependency installation | `pip3 install -r requirements.txt`             | `uv sync --frozen` in two steps (dependencies, then project)          |
+| Layer cache             | Any change to `app/` reinstalls the dependencies | The dependencies are reinstalled only when `pyproject.toml` or `uv.lock` change |
+| Container command       | `CMD ["python3", "api_server.py"]`             | `CMD ["myapp-server"]`                                                |
+
+### Project Structure
+
+```
+myapp-uv/
+├── pyproject.toml          # Project metadata, dependencies and the myapp-server command
+├── uv.lock                 # Locked versions of all the dependencies (managed by uv)
+├── .python-version         # Python version of the project (3.12)
+├── requirements.txt        # Generated from uv.lock for pip-based workflows
+├── conf.yaml               # Default configuration of the API server
+├── test_conf.yaml          # Alternative configuration (port 5050) passed at runtime
+├── Dockerfile
+├── .dockerignore           # Files excluded from the Docker build context
+└── src/myapp/
+    ├── api_server.py       # Entry point: main() reads the configuration and starts the server
+    ├── config/             # ConfigLoader (reads conf.yaml)
+    └── resources/          # Flask-RESTful TestResource
+```
+
+The `[project.scripts]` section of `pyproject.toml` declares the `myapp-server` command, that runs the `main()`
+function of the `myapp.api_server` module:
+
+```toml
+[project]
+name = "myapp"
+version = "0.1.0"
+requires-python = ">=3.10"
+dependencies = [
+    "flask>=2.3,<3",
+    "flask-restful>=0.3.10",
+    "pyyaml>=6.0",
+]
+
+[project.scripts]
+myapp-server = "myapp.api_server:main"
+```
+
+The Python code is **the same** as `myapp` (see [Application Code](#application-code)). The only differences are:
+
+- the imports start from the package name (e.g., `from myapp.config.config_loader import ConfigLoader`), since the
+  code is installed as the `myapp` package instead of being found through `PYTHONPATH`;
+- `ConfigLoader` searches `conf.yaml` in the working directory and then in the project root (the `myapp-uv` folder).
+
+### Run the Application Locally
+
+Before building the image, the application can be tested locally. From the `myapp-uv` folder:
+
+```bash
+uv sync
+uv run myapp-server
+```
+
+The API is available at [http://localhost:7070/api/iot/test](http://localhost:7070/api/iot/test). Stop the server with `CTRL+C`.
+The same `myapp-server` command will be the command executed by the container.
+
+### Dockerfile with uv
+
+```dockerfile
+# Base image with Python 3.12 (Debian slim)
+FROM python:3.12-slim
+
+# Copy the uv binary from the official uv image (pinned version for reproducible builds)
+COPY --from=ghcr.io/astral-sh/uv:0.13.0 /uv /uvx /bin/
+
+# Set the target container working directory to /app
+WORKDIR /app
+
+# uv settings: compile the bytecode at install time, use the Python of the image (no downloads)
+# and print the application output without buffering
+ENV UV_COMPILE_BYTECODE=1 \
+    UV_PYTHON_DOWNLOADS=never \
+    PYTHONUNBUFFERED=1
+
+# 1. Install only the dependencies, using the locked versions of uv.lock.
+#    This layer is rebuilt only when pyproject.toml or uv.lock change, not when the source code changes
+COPY pyproject.toml uv.lock .python-version ./
+RUN uv sync --frozen --no-dev --no-install-project
+
+# 2. Copy the source code and the default configuration, then install the project itself
+COPY src ./src
+COPY conf.yaml ./conf.yaml
+RUN uv sync --frozen --no-dev
+
+# Use the virtual environment created by uv
+ENV PATH="/app/.venv/bin:$PATH"
+
+# Exposed Port of the API Server
+EXPOSE 7070
+
+# Run the target application (command declared in pyproject.toml)
+CMD ["myapp-server"]
+```
+
+With respect to the Dockerfile of `myapp`:
+
+- The base image is the same (`python:3.12-slim`) and its Python version matches the one of `.python-version`:
+  `UV_PYTHON_DOWNLOADS=never` forces uv to use the Python of the image instead of downloading another one.
+- uv is not installed with a script or with `pip`: `COPY --from=ghcr.io/astral-sh/uv:0.13.0 /uv /uvx /bin/` copies
+  the executable from the official uv image (a **multi-stage copy**), pinning its version.
+- The dependencies are installed in **two steps** to exploit the **layer cache** of Docker
+  (see [Building & Caching](#building--caching)):
+  - the first step copies only `pyproject.toml`, `uv.lock` and `.python-version` and installs only the dependencies
+    (`--no-install-project`). This layer is rebuilt only when the dependencies change;
+  - the second step copies the source code and installs the project itself. Changing the code rebuilds only these
+    last layers, so the dependencies are not downloaded and installed again.
+
+  In `myapp`, instead, `COPY ./app /app` comes before `pip3 install`: any change to the code invalidates the cache and
+  all the dependencies are installed again at each build.
+- `--frozen` installs exactly the versions of `uv.lock` (the build fails if the lock file is not up to date), so the
+  image contains the same versions tested locally, and `--no-dev` skips the development dependencies.
+- The dependencies are installed in a virtual environment (`/app/.venv`), added to the `PATH`, so that the `CMD`
+  can directly run the `myapp-server` command. `PYTHONPATH` is not needed anymore because the code is installed as
+  a package.
+- `UV_COMPILE_BYTECODE` compiles the Python files at build time to speed up the startup of the container.
+- A single `ENV` instruction sets more variables, using the `KEY=value` syntax and `\` to split it on more lines.
+
+Since the project folder contains also the local virtual environment (`.venv`), the `.dockerignore` file excludes it
+(and the caches) from the **build context**, the set of files sent to Docker to build the image:
+
+```text
+# Files not sent to the Docker build context
+.venv/
+**/__pycache__/
+.mypy_cache/
+.idea/
+.git/
+```
+
+### Running the Application in the Container: `myapp-server` vs `uv run`
+
+Locally we start the application with `uv run myapp-server`, while the `CMD` of the Dockerfile directly runs
+`myapp-server`, without `uv run`. Both options work, but they behave differently.
+
+**Where does the `myapp-server` command come from?** The `[project.scripts]` section of `pyproject.toml` declares the
+command:
+
+```toml
+[project.scripts]
+myapp-server = "myapp.api_server:main"
+```
+
+When `uv sync` installs the project, it creates in the `bin` folder of the virtual environment
+(`/app/.venv/bin/myapp-server` in the container) a small executable script that imports and calls the `main()`
+function with the Python of the virtual environment:
+
+```python
+#!/app/.venv/bin/python
+import sys
+from myapp.api_server import main
+if __name__ == "__main__":
+    sys.exit(main())
+```
+
+Since the Dockerfile adds `/app/.venv/bin` to the `PATH` (`ENV PATH="/app/.venv/bin:$PATH"`), the command can be
+executed simply by its name, like any other program installed in the container. Locally, `uv run myapp-server` runs
+exactly the same script, after checking that the virtual environment is up to date.
+
+**Option 1 (used in the Dockerfile): run the command directly**
+
+```dockerfile
+CMD ["myapp-server"]
+```
+
+The application is the main process of the container (PID 1), it receives directly the signals sent by Docker
+(e.g., the `SIGTERM` of `docker stop`), and it starts immediately because the virtual environment has already been
+created during the build of the image.
+
+**Option 2: run the command through `uv run`**
+
+```dockerfile
+CMD ["uv", "run", "myapp-server"]
+```
+
+This is the same command used locally, but in a container it has some drawbacks:
+
+- `uv run` **synchronizes** the virtual environment with `pyproject.toml` and `uv.lock` before running the command.
+  In the container this work has already been done by `uv sync` during the build, but `uv run` repeats it at each
+  start. For example, starting the container with this command, the logs show that the project is built and
+  installed again:
+
+  ```bash
+     Building myapp @ file:///app
+        Built myapp @ file:///app
+  Uninstalled 1 package in 1ms
+  Installed 1 package in 2ms
+  Bytecode compiled 191 files in 43ms
+  ```
+
+  This slows down the startup and modifies the content of the container at runtime (and, if the environment were not
+  up to date, uv would try to download packages when the container starts).
+- `uv` becomes the main process of the container (PID 1) and the application runs as its child process, so the
+  signals sent by Docker reach the application only because uv forwards them.
+
+The synchronization can be disabled with the `--no-sync` option:
+
+```dockerfile
+CMD ["uv", "run", "--no-sync", "myapp-server"]
+```
+
+**In summary**: uv is used at **build time** to create the virtual environment (`uv sync --frozen`), while at
+**runtime** the container directly executes the command of the application. This is the approach used in our
+Dockerfile (both options are described in the [uv documentation for Docker](https://docs.astral.sh/uv/guides/integration/docker/)).
+
+To try the second option without changing the Dockerfile, we can override the `CMD` of the image passing a different
+command after the image name in `docker run` (after building the image as described in the next section):
+
+```bash
+docker run --name=myapp-uv -p 7070:7070 -d myapp-uv:0.1 uv run myapp-server
+docker logs myapp-uv
+```
+
+In this case `docker ps` reports `"uv run myapp-server"` in the `COMMAND` column. Remove the container before
+continuing with the next sections:
+
+```bash
+docker rm -f myapp-uv
+```
+
+### Build the uv Container
+
+The build command is the same, run in the `myapp-uv` folder. We use a different image name (`myapp-uv`) to keep both
+versions on the Docker host:
+
+```bash
+docker build -t myapp-uv:0.1 .
+```
+
+The output reports the execution of each instruction of the Dockerfile (the details depend on the Docker version):
+
+```bash
+ => [internal] load build definition from Dockerfile
+ => [internal] load metadata for ghcr.io/astral-sh/uv:0.13.0
+ => [internal] load metadata for docker.io/library/python:3.12-slim
+ => [internal] load .dockerignore
+ => [stage-0 1/8] FROM docker.io/library/python:3.12-slim
+ => [internal] load build context
+ => [stage-0 2/8] COPY --from=ghcr.io/astral-sh/uv:0.13.0 /uv /uvx /bin/
+ => [stage-0 3/8] WORKDIR /app
+ => [stage-0 4/8] COPY pyproject.toml uv.lock .python-version ./
+ => [stage-0 5/8] RUN uv sync --frozen --no-dev --no-install-project
+ => [stage-0 6/8] COPY src ./src
+ => [stage-0 7/8] COPY conf.yaml ./conf.yaml
+ => [stage-0 8/8] RUN uv sync --frozen --no-dev
+ => exporting to image
+ => => naming to docker.io/library/myapp-uv:0.1
+```
+
+To see the effect of the two installation steps, change something in the source code (e.g., the response of
+`src/myapp/resources/test_resource.py`) and build the image again: the steps from 2 to 5, including the installation
+of the dependencies, are reported as `CACHED` and only the last three steps are executed:
+
+```bash
+ => CACHED [stage-0 2/8] COPY --from=ghcr.io/astral-sh/uv:0.13.0 /uv /uvx /bin/
+ => CACHED [stage-0 3/8] WORKDIR /app
+ => CACHED [stage-0 4/8] COPY pyproject.toml uv.lock .python-version ./
+ => CACHED [stage-0 5/8] RUN uv sync --frozen --no-dev --no-install-project
+ => [stage-0 6/8] COPY src ./src
+ => [stage-0 7/8] COPY conf.yaml ./conf.yaml
+ => [stage-0 8/8] RUN uv sync --frozen --no-dev
+```
+
+### Run the uv Container
+
+The `docker run` parameters are the same used for `myapp`, only the container and image names change:
+
+```bash
+docker run --name=myapp-uv -p 7070:7070 --restart always -d myapp-uv:0.1
+```
+
+Checking the running containers with `docker ps`, the `COMMAND` column now shows the `myapp-server` command
+instead of `python3 api_server.py`:
+
+```bash
+CONTAINER ID   IMAGE          COMMAND          CREATED         STATUS         PORTS                    NAMES
+f1c934608868   myapp-uv:0.1   "myapp-server"   2 seconds ago   Up 2 seconds   0.0.0.0:7070->7070/tcp   myapp-uv
+```
+
+The logs (`docker logs --tail 100 -f myapp-uv`) report the configuration file read from the working directory of the
+container (`/app`) and the address of the endpoint:
+
+```bash
+Read Configuration from file (/app/conf.yaml): {'rest': {'api_prefix': '/api/iot', 'host': '0.0.0.0', 'port': 7070}}
+Starting HTTP RESTful API Server ...
+HTTP RESTful API Server running on http://0.0.0.0:7070/api/iot/test
+```
+
+The API is available at [http://localhost:7070/api/iot/test](http://localhost:7070/api/iot/test) with the same
+response of `myapp`:
+
+```json
+{
+  "location_id": "test",
+  "location_name": "test",
+  "latitude": 0.0,
+  "longitude": 0.0
+}
+```
+
+### Run the uv Container with Configuration File
+
+Since the working directory of the container is still `/app` and the configuration file is still `/app/conf.yaml`,
+the volume used to pass a different configuration does not change. From the `myapp-uv` folder:
+
+```bash
+docker run --name=myapp-uv -p 5050:5050 -v ${PWD}/test_conf.yaml:/app/conf.yaml --restart always -d myapp-uv:0.1
+```
+
+The logs report the new port, and the API is available at [http://localhost:5050/api/iot/test](http://localhost:5050/api/iot/test):
+
+```bash
+Read Configuration from file (/app/conf.yaml): {'rest': {'api_prefix': '/api/iot', 'host': '0.0.0.0', 'port': 5050}}
+Starting HTTP RESTful API Server ...
+HTTP RESTful API Server running on http://0.0.0.0:5050/api/iot/test
+```
+
+### Stop & Remove the uv Container
+
+```bash
+docker stop myapp-uv
+docker rm myapp-uv
+```
+
+As for `myapp`, the server handles the `SIGTERM` signal sent by `docker stop`, so the container stops immediately
+with exit code `0` (see [Stop & Remove the Container](#stop--remove-the-container)).
