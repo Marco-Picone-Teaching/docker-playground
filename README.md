@@ -1381,13 +1381,26 @@ The output reports the execution of each instruction of the Dockerfile (the deta
 ```
 
 At the end of the process, the image `myapp:0.1` is created and available on the Docker host.
-The check the image you can run the following command:
+To check the image you can list all the images available on the Docker host:
 
 ```bash
 docker images
 ```
 
-On linux system you can use the following command to check the image:
+or only the images of the `myapp` repository, passing its name to the command:
+
+```bash
+docker images myapp
+```
+
+The output will be something like (the columns depend on the Docker version):
+
+```bash
+IMAGE       ID             DISK USAGE   CONTENT SIZE   EXTRA
+myapp:0.1   b182b8f999d9        238MB         52.3MB
+```
+
+On Linux and macOS the output of `docker images` can also be filtered with `grep` (e.g., `docker images | grep myapp`).
 
 ### Run the Container
 
@@ -1459,34 +1472,60 @@ and you should receive the following response:
 
 ### Run the Container with Configuration File
 
-Create a new file `test_conf.yaml` (there is one in the main folder) 
-containing a changed configuration with a new `api_prefix` and a different `port` as follows:
+The configuration file `conf.yaml` is copied into the image during the build. To change the configuration we do not
+need to build a new image: we can replace the file when the container starts, using a **volume** that maps a local
+file to a file of the container.
+
+The `myapp` folder contains the file `test_conf.yaml`, with a different API prefix (`/api/iot/v2`) and a different
+port (`5050`):
 
 ```yaml
+# API Server configuration with a different API prefix and port (passed to the container at runtime)
 rest:
-  api_prefix: "/api/iot"
+  api_prefix: "/api/iot/v2"
   host: "0.0.0.0"
   port: 5050
 ```
 
-You can pass the local file to overwrite the original on in the 
-image container using the syntax `-v local_file_path:container_image_file_path` as follows:
+Before running the new container, stop and remove the previous one (see
+[Stop & Remove the Container](#stop--remove-the-container)), since the name `myapp` is already used.
+Then pass the local file to the container with the syntax `-v local_file_path:container_file_path`: the file is
+mounted on `/app/conf.yaml` and replaces the one of the image. The local path must be absolute or start with `./`
+(a plain name such as `test_conf.yaml` is interpreted as the name of a Docker volume, not as a file):
 
 ```bash
 docker run --name=myapp -p 5050:5050 -v <PATH_TO_FILE>/test_conf.yaml:/app/conf.yaml --restart always -d myapp:0.1
 ```
 
-On **Linux System** you can use the `${PWD}` command to automatically retrieve the path to the current local folder
+On Linux and macOS (and in Windows PowerShell) you can use `${PWD}` to automatically retrieve the path of the current
+folder (run the command from the `myapp` folder):
 
 ```bash
 docker run --name=myapp -p 5050:5050 -v ${PWD}/test_conf.yaml:/app/conf.yaml --restart always -d myapp:0.1
 ```
 
-With the updated configuration you can access the API using the following URL: [http://localhost:5050/api/iot/test](http://localhost:5050/api/iot/test)
+The logs of the container (`docker logs myapp`) show that the application has read the new configuration:
 
-This change in the configuration file is useful to show how to pass a configuration file to the container at runtime.
-In this simple example, the configuration changes only the port and the API prefix but in a real application, the configuration file can contain more complex configurations.
-Furthermore, as previously mentioned the port mapping can be also done through the -p parameter and not only through the configuration file.
+```bash
+Read Configuration from file (/app/conf.yaml): {'rest': {'api_prefix': '/api/iot/v2', 'host': '0.0.0.0', 'port': 5050}}
+Starting HTTP RESTful API Server ...
+HTTP RESTful API Server running on http://0.0.0.0:5050/api/iot/v2/test
+```
+
+With the updated configuration the API is available at the new URL
+[http://localhost:5050/api/iot/v2/test](http://localhost:5050/api/iot/v2/test), while the previous one
+(`/api/iot/test`) returns `404 Not Found`.
+
+Some remarks:
+
+- The same image can be used with different configurations: the configuration is a parameter of the container, not
+  of the image. In a real application the configuration file can contain many more parameters (e.g., the addresses
+  and credentials of databases or brokers).
+- The port in the configuration file is the port on which the application listens **inside** the container. The
+  `-p` parameter maps a port of the host to it (`-p <host_port>:<container_port>`), so it must use the same
+  container port (`5050`). The host port can be different: with `-p 8080:5050` the API is available on port `8080`
+  of the host. In this case changing only the `-p` parameter, without changing the configuration file, would be
+  enough to expose the API on a different port of the host.
 
 ### Stop & Remove the Container
 
@@ -1913,18 +1952,21 @@ response of `myapp`:
 ### Run the uv Container with Configuration File
 
 Since the working directory of the container is still `/app` and the configuration file is still `/app/conf.yaml`,
-the volume used to pass a different configuration does not change. From the `myapp-uv` folder:
+the volume used to pass a different configuration does not change. After removing the previous `myapp-uv`
+container, from the `myapp-uv` folder run:
 
 ```bash
 docker run --name=myapp-uv -p 5050:5050 -v ${PWD}/test_conf.yaml:/app/conf.yaml --restart always -d myapp-uv:0.1
 ```
 
-The logs report the new port, and the API is available at [http://localhost:5050/api/iot/test](http://localhost:5050/api/iot/test):
+The `myapp-uv` folder contains the same `test_conf.yaml` of `myapp` (API prefix `/api/iot/v2` and port `5050`).
+The logs report the new configuration, and the API is available at
+[http://localhost:5050/api/iot/v2/test](http://localhost:5050/api/iot/v2/test):
 
 ```bash
-Read Configuration from file (/app/conf.yaml): {'rest': {'api_prefix': '/api/iot', 'host': '0.0.0.0', 'port': 5050}}
+Read Configuration from file (/app/conf.yaml): {'rest': {'api_prefix': '/api/iot/v2', 'host': '0.0.0.0', 'port': 5050}}
 Starting HTTP RESTful API Server ...
-HTTP RESTful API Server running on http://0.0.0.0:5050/api/iot/test
+HTTP RESTful API Server running on http://0.0.0.0:5050/api/iot/v2/test
 ```
 
 ### Stop & Remove the uv Container

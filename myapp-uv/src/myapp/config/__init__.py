@@ -1,1 +1,1 @@
-""" Configuration management (conf.yaml in the service root or in the working directory) """
+""" Configuration management (conf.yaml in the working directory or in the project root) """
